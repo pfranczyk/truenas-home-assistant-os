@@ -5,7 +5,7 @@ Skrypt instalujący Home Assistant OS (HAOS) jako maszynę wirtualną na TrueNAS
 ## Wymagania
 
 - TrueNAS SCALE / Community Edition, procesor x86-64 z włączoną wirtualizacją (VT-x / AMD-V)
-- minimum 8 GiB wolnego miejsca w puli (dysk maszyny może urosnąć do 32 GiB lub więcej)
+- 40 GiB wolnego miejsca w puli na dysk 32 GiB; od 8 GiB z dyskiem Sparse (patrz [Dysk](#dysk))
 - 2 GiB wolnej pamięci RAM
 - dostęp do internetu, serwer DHCP w sieci lokalnej
 
@@ -55,6 +55,7 @@ Kreator wymaga terminala, dlatego nie działa uruchomiony przez `curl ... | sudo
 | `-c LICZBA` | liczba rdzeni | 2 |
 | `-m MiB` | pamięć RAM | 2048 |
 | `-s GiB` | rozmiar dysku, minimum 32 | 32 |
+| `-S` | dysk Sparse, bez rezerwacji miejsca | |
 | `-v WERSJA` | wersja HAOS, także beta | najnowsza stabilna |
 | `-a` | autostart maszyny razem z TrueNAS | |
 | `-N` | bez uruchamiania maszyny po instalacji | |
@@ -84,6 +85,14 @@ Przykładowe zakończenie:
 
   Otwórz w przeglądarce:  http://192.168.1.50:8123
 ```
+
+## Dysk
+
+Skrypt tworzy zwykły dysk, który od razu rezerwuje całe miejsce w puli. Dysk może zająć najwyżej 80% wolnego miejsca.
+
+Jeśli miejsca jest za mało, kreator wyświetla ostrzeżenie i po potwierdzeniu tworzy dysk Sparse, który zajmuje tylko tyle, ile zapisano. Trzeba wtedy pilnować wolnego miejsca w puli: gdy się skończy, maszyna może przestać działać i stracić dane.
+
+Przy instalacji bez pytań (`-y`) brak miejsca przerywa instalację, chyba że podano `-S`.
 
 ## Sieć
 

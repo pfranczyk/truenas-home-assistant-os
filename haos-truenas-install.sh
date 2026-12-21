@@ -14,6 +14,7 @@
 #   -c RDZENIE  liczba rdzeni (domyślnie: 2)
 #   -m MiB      pamięć w MiB (domyślnie: 2048)
 #   -s GiB      rozmiar dysku w GiB (domyślnie: 32, minimum 32)
+#   -S          dysk Sparse: zajmuje tyle, ile zapisano, bez rezerwacji miejsca
 #   -v WERSJA   wersja HAOS, także beta (domyślnie: najnowsza stabilna)
 #   -a          włącz autostart VM przy starcie TrueNAS
 #   -N          nie uruchamiaj VM po utworzeniu
@@ -24,7 +25,7 @@
 set -euo pipefail
 
 PARENT="" NAME="" NIC="" CORES="" MEM="" SIZE_GIB="" VERSION="" AUTOSTART=""
-START=true ASSUME_YES=false CHECK_ONLY=true
+START=true ASSUME_YES=false CHECK_ONLY=true FORCE_SPARSE=false SPARSE=false
 ARGS=("$@")
 REPO="home-assistant/operating-system"
 MIB=$((1024 * 1024))
@@ -35,10 +36,12 @@ die()  { echo "BŁĄD: $*" >&2; exit 1; }
 info() { echo ">>> $*"; }
 warn() { echo "UWAGA: $*" >&2; }
 size() { numfmt --to=iec-i --suffix=B "$1"; }
+# Zwykły dysk rezerwuje całe miejsce od razu; TrueNAS pozwala zająć nim do 80% wolnego miejsca.
+disk_needs() { echo $((${SIZE_GIB:-32} * GIB / 4 * 5)); }
 
-usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
-while getopts "p:n:i:c:m:s:v:aNkyh" opt; do
+while getopts "p:n:i:c:m:s:Sv:aNkyh" opt; do
   case "$opt" in
     p) PARENT="$OPTARG" ;;
     n) NAME="$OPTARG" ;;
@@ -46,6 +49,7 @@ while getopts "p:n:i:c:m:s:v:aNkyh" opt; do
     c) CORES="$OPTARG" ;;
     m) MEM="$OPTARG" ;;
     s) SIZE_GIB="$OPTARG" ;;
+    S) FORCE_SPARSE=true ;;
     v) VERSION="$OPTARG" ;;
     a) AUTOSTART=true ;;
     N) START=false ;;
@@ -137,7 +141,7 @@ check_hardware() {
 }
 
 check_storage() {
-  local list name free key idx
+  local list name free key most=0
   if ! list=$(zfs list -Hp -t filesystem -o name,avail,keystatus); then
     c_err "Nie udało się odczytać listy pul"; return
   fi
@@ -148,12 +152,17 @@ check_storage() {
     [ "$key" != unavailable ] || continue   # zablokowany zbiór szyfrowany
     [ "$free" -ge "$MIN_POOL" ] || continue
     DS_NAMES+=("$name"); DS_FREE+=("$free")
+    if [ -z "$PARENT" ] || [ "$name" = "$PARENT" ]; then
+      if [ "$free" -gt "$most" ]; then most=$free; fi
+    fi
   done <<<"$list"
 
   if [ "${#DS_NAMES[@]}" -eq 0 ]; then
     c_err "Brak puli z co najmniej $(size "$MIN_POOL") wolnego miejsca"
   elif [ -n "$PARENT" ] && ! in_list "$PARENT" "${DS_NAMES[@]}"; then
     c_err "Zbiór '$PARENT' nie istnieje, jest zablokowany, systemowy albo ma mniej niż $(size "$MIN_POOL") wolnego"
+  elif ! $FORCE_SPARSE && [ "$most" -lt "$(disk_needs)" ]; then
+    c_warn "Miejsce na dysk VM: $(size "$most"), a dysk ${SIZE_GIB:-32} GiB potrzebuje $(size "$(disk_needs)") – możliwy tylko dysk Sparse"
   else
     c_ok "Miejsce na dysk VM, pasujące zbiory danych: ${#DS_NAMES[@]}"
   fi
@@ -383,12 +392,12 @@ step_network() {
 step_resources() {
   local cores=2 def=1 rec1="" rec2=""
   if [ "$HOST_CPUS" -lt 2 ]; then cores=1; fi
-  if [ "$MEM_FREE" -ge $((4096 * MIB)) ] && [ "$(ds_free "$PARENT")" -ge $((64 * GIB)) ]; then
+  if [ "$MEM_FREE" -ge $((4096 * MIB)) ] && [ "$(ds_free "$PARENT")" -ge $((80 * GIB)) ]; then
     def=2 rec2="  <- zalecane"
   else
     rec1="  <- zalecane"
   fi
-  echo; echo "[5/8] Zasoby (wolna pamięć: $(size "$MEM_FREE"); dysk zajmuje tylko tyle, ile faktycznie zapisano)"
+  echo; echo "[5/8] Zasoby (wolna pamięć: $(size "$MEM_FREE"), wolne miejsce: $(size "$(ds_free "$PARENT")"))"
   menu "$def" \
     "Podstawowe  rdzenie: $cores, 2 GiB RAM, dysk 32 GiB$rec1" \
     "Wygodne     rdzenie: $cores, 4 GiB RAM, dysk 64 GiB$rec2" \
@@ -431,16 +440,42 @@ step_autostart() {
 
 yes_no() { if $1; then echo "tak"; else echo "nie"; fi; }
 
+disk_fits() { [ "$(ds_free "$PARENT")" -ge "$(disk_needs)" ]; }
+
+confirm_sparse() {
+  local answer yellow="" reset=""
+  if $FORCE_SPARSE || disk_fits; then return 0; fi
+  if [ -t 1 ]; then yellow=$'\e[1;33m' reset=$'\e[0m'; fi
+  cat <<EOF
+
+$yellow      ============================================================
+      UWAGA: za mało miejsca na zwykły dysk
+      Wolne: $(size "$(ds_free "$PARENT")"), potrzeba: $(size "$(disk_needs)")
+
+      Można utworzyć dysk Sparse, który rośnie razem z danymi.
+      Gdy w puli skończy się miejsce, grozi to utratą danych.
+      ============================================================$reset
+
+EOF
+  while true; do
+    read -r -p "      Utworzyć dysk Sparse? [t/N]: " answer || die "przerwano"
+    case "${answer,,}" in
+      t|tak|y)  return 0 ;;
+      ""|n|nie) return 1 ;;
+      *)        echo "      Wpisz t albo n." ;;
+    esac
+  done
+}
+
 summary() {
-  local free
-  free=$(ds_free "$PARENT")
+  if $FORCE_SPARSE || ! disk_fits; then SPARSE=true; else SPARSE=false; fi
   cat <<EOF
 
 [8/8] Podsumowanie
       TrueNAS:      $TN_VERSION
       HAOS:         $VERSION$($BETA && echo " (BETA)")
       Maszyna:      $NAME (rdzenie: $CORES, RAM: $MEM MiB)
-      Dysk:         $PARENT/$NAME ($SIZE_GIB GiB)
+      Dysk:         $PARENT/$NAME ($SIZE_GIB GiB$($SPARSE && echo ", Sparse"))
       Sieć:         $NIC
       Autostart:    $(yes_no "$AUTOSTART")
       Start teraz:  $(yes_no "$START")
@@ -453,8 +488,9 @@ EOF
   if $START && [ "$MEM_FREE" -lt $((MEM * MIB)) ]; then
     warn "wolna pamięć to $(size "$MEM_FREE"), a VM potrzebuje $MEM MiB – może się nie uruchomić"
   fi
-  if [ "$free" -lt $((SIZE_GIB * GIB)) ]; then
-    warn "w '$PARENT' jest wolne $(size "$free"), a dysk VM może urosnąć do $SIZE_GIB GiB"
+  if ! disk_fits; then
+    warn "za mało miejsca w '$PARENT' na dysk $SIZE_GIB GiB (wolne $(size "$(ds_free "$PARENT")"), potrzeba $(size "$(disk_needs)"))"
+    if $FORCE_SPARSE; then warn "gdy w puli skończy się miejsce, dysk Sparse grozi utratą danych"; fi
   fi
 }
 
@@ -463,6 +499,7 @@ if $ASSUME_YES; then
   if [ "$CORES" -gt "$HOST_CPUS" ]; then CORES=$HOST_CPUS; fi
   if name_taken "$NAME"; then die "nazwa '$NAME' jest już zajęta – podaj inną (-n)"; fi
   summary
+  $FORCE_SPARSE || disk_fits || die "za mało miejsca na dysk; aby mimo to utworzyć dysk Sparse, dodaj -S"
 else
   echo "Enter wybiera wartość w nawiasie [ ]. Ctrl+C przerywa. Nic nie powstanie przed wybraniem \"Instaluj\"."
   step_version
@@ -480,7 +517,7 @@ else
     summary
     menu 1 "Instaluj" "Zmień ustawienia" "Anuluj"
     case "$MENU" in
-      0) break ;;
+      0) if confirm_sparse; then break; fi ;;
       1) step_version; step_storage; step_network; step_resources; step_name; step_autostart ;;
       2) echo "Anulowano. Niczego nie zmieniono."; exit 0 ;;
     esac
@@ -532,8 +569,8 @@ xz -d "$WORK/haos.qcow2.xz" || die "nie udało się rozpakować obrazu"
 
 # --- Zvol --------------------------------------------------------------------
 info "Tworzę dysk $ZVOL"
-midclt call pool.dataset.create "$(jq -n --arg name "$ZVOL" --argjson size $((SIZE_GIB * GIB)) \
-  '{name: $name, type: "VOLUME", volsize: $size, sparse: true, force_size: true}')" >/dev/null \
+midclt call pool.dataset.create "$(jq -n --arg name "$ZVOL" --argjson size $((SIZE_GIB * GIB)) --argjson sparse "$SPARSE" \
+  '{name: $name, type: "VOLUME", volsize: $size, sparse: $sparse, force_size: $sparse}')" >/dev/null \
   || die "nie udało się utworzyć dysku $ZVOL"
 ZVOL_CREATED=true
 for _ in $(seq 1 30); do [ -e "$ZDEV" ] && break; sleep 1; done
